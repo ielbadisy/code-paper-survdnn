@@ -1,0 +1,228 @@
+---
+title: "Supplementary File: Demonstration of `survdnn` with Benchmark and API Examples"
+format: pdf
+---
+
+# Part 1: METABRIC benchmark
+
+## Load the necessary packages
+
+```{r}
+if (!requireNamespace("pacman", quietly = TRUE)) {
+  install.packages("pacman")
+  }
+
+pacman::p_load(
+  survdnn,
+  survival,
+  randomForestSRC,
+  partykit,
+  party,
+  pec,
+  dplyr,
+  ggplot2,
+  rsample
+  )
+
+```
+
+## Load and preprocess METABRIC dataset
+
+```{r}
+data_path <- "metabric.csv"
+metabric <- read.csv(data_path)
+vars <- c("overall_survival_months", "overall_survival",
+          "age_at_diagnosis", "tumor_size", "lymph_nodes_examined_positive",
+          "nottingham_prognostic_index", "tumor_stage", "neoplasm_histologic_grade",
+          "chemotherapy", "hormone_therapy", "radio_therapy",
+          "er_status", "her2_status", "pr_status")
+
+df <- metabric[, vars] |>
+  na.omit() |>
+  mutate(across(where(is.character), as.factor))
+
+# Define the survival model formula
+form <- Surv(overall_survival_months, overall_survival) ~
+  age_at_diagnosis + tumor_size + lymph_nodes_examined_positive +
+  nottingham_prognostic_index + tumor_stage + neoplasm_histologic_grade +
+  chemotherapy + hormone_therapy + radio_therapy +
+  er_status + her2_status + pr_status
+
+
+times <- seq(1, 351, by = 12)
+```
+
+## Benchmark function for comparing survival models via cross-validation
+
+```{r}
+benchmark_cv_metabric <- function(data, formula, times, folds = 5, seed = 123, verbose = TRUE) {
+  set.seed(seed)
+  splits <- vfold_cv(data, v = folds, strata = overall_survival)
+
+  results <- purrr::map_dfr(seq_along(splits$splits), function(i) {
+    if (verbose) message(sprintf("Starting fold %d of %d...", i, folds))
+
+    split <- splits$splits[[i]]
+    train <- analysis(split)
+    test  <- assessment(split)
+
+    if (nrow(train) < 50 || nrow(test) < 20) {
+      if (verbose) message(sprintf("Skipping fold %d: not enough rows in train/test.", i))
+      return(NULL)
+      }
+
+    safe_run <- purrr::safely(function() {
+      mod_cox <- coxph(formula, data = train, x = TRUE, y = TRUE)
+      mod_rsf <- rfsrc(formula, data = train, ntree = 500)
+      mod_cf  <- pecCforest(formula = formula, data = train,
+                            controls = cforest_unbiased(ntree = 500))
+      mod_dnn <- survdnn(formula = formula, data = train, loss = "cox", epochs = 300,
+                         hidden = c(64, 32), activation = "gelu", lr = 5e-4, verbose = FALSE)
+
+      fix <- function(mat) {
+        stopifnot(ncol(mat) == length(times))
+        colnames(mat) <- paste0("t=", times)
+        as.data.frame(mat)
+        }
+
+      y_test <- Surv(test$overall_survival_months, test$overall_survival)
+
+      tibble(
+        fold = i,
+        model = c("CoxPH", "RSF", "CForest", "SurvDNN"),
+        cindex = c(
+          cindex_survmat(y_test, fix(predictSurvProb(mod_cox, test, times))),
+          cindex_survmat(y_test, fix(predictSurvProb(mod_rsf, test, times))),
+          cindex_survmat(y_test, fix(predictSurvProb(mod_cf,  test, times))),
+          cindex_survmat(y_test, fix(predict(mod_dnn, test, times = times, type = "survival")))
+          ))
+          })
+
+    result <- safe_run()
+    if (!is.null(result$error)) {
+      warning(paste("Error in fold", i, ":", result$error$message))
+      return(NULL)
+      } else {
+      return(result$result)
+      }
+      })
+
+  if (verbose) message("All folds completed.")
+  return(results)
+  }
+```
+
+## Run CV benchmark
+
+```{r}
+bench_results <- benchmark_cv_metabric(df, form, times, folds = 5)
+```
+
+## Summarize export benchmark results
+
+```{r}
+summary <- bench_results |>
+  group_by(model) |>
+  summarise(mean_cindex = mean(cindex), sd_cindex = sd(cindex)) |>
+  arrange(desc(mean_cindex))
+
+print(summary)
+
+cindex_metabric <- summary
+
+write.csv(cindex_metabric, "cindex_metabric.csv")
+```
+
+# Part 2: `survdnn` API demonstration
+
+## Fit model on toy dataset to demonstrate basic usage
+
+```{r}
+
+mod <- survdnn(Surv(time, status) ~ age + karno + celltype, data = veteran,
+               hidden = c(32, 16), epochs = 300, loss = "cox", verbose = TRUE)
+```
+
+## Summarize model architecture and training setup
+
+```{r}
+summary(mod)
+```
+
+## Cross-validation to assess performance stability
+
+```{r}
+cv_results <- cv_survdnn(Surv(time, status) ~ age + karno + celltype, data = veteran,
+                         times = c(30, 90, 180), metrics = c("cindex", "ibs"),
+                         folds = 3, hidden = c(16, 8), loss = "cox", epochs = 100)
+print(cv_results)
+```
+
+
+
+## Define hyperparameter grid for tuning
+
+```{r}
+grid <- list(
+  hidden     = list(c(32, 16)),
+  lr         = c(1e-3),
+  activation = c("relu", "gelu"),
+  epochs     = c(50, 200),
+  loss       = c("cox", "aft")
+  )
+```
+
+## Tune the model over grid and evaluate based on C-index
+
+```{r}
+tune_res <- tune_survdnn(Surv(time, status) ~ age + karno + celltype, data = veteran,
+                         times = c(30, 90, 180), metrics = "cindex",
+                         param_grid = grid, folds = 3, refit = FALSE, return = "all")
+
+```
+
+
+
+## Summarize tuning results
+
+```{r}
+benchmark_results <- summarize_tune_survdnn(tune_res, by_time = TRUE)
+```
+
+## Convert hidden from list to string
+
+```{r}
+benchmark_results_clean <- benchmark_results %>%
+  mutate(
+    hidden = sapply(hidden, function(x) paste(x, collapse = "-")),
+    across(where(is.numeric), ~ round(.x, 3))  # round all numeric columns to 3 digits
+  )
+
+write.csv(benchmark_results_clean, "benchmark_results.csv", row.names = FALSE)
+```
+
+
+
+# Plot training loss to diagnose convergence behavior
+
+```{r}
+plot(mod$loss_history, type = "l", col = "blue", lwd = 2,
+     main = "Training Loss Over Epochs", xlab = "Epoch", ylab = "Loss")
+```
+
+
+# Plot survival curves by 'celltype' group to visualize survival differences
+
+```{r}
+plot(mod, group_by = "celltype", times = 1:300)
+ggplot2::ggsave(filename = "survival_by_celltype.png", width = 8, height = 6, dpi = 300)
+```
+
+
+
+# Show only mean survival curve across 'celltype' groups
+
+
+```{r}
+plot(mod, group_by = "celltype", times = 1:300, plot_mean_only = TRUE)
+```
